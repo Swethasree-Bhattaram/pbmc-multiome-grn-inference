@@ -1,411 +1,424 @@
-# MultiVI: the workflow, part by part, and what depends on what
+# MultiVI: exact mechanics — every matrix, its shape, its math, and its meaning
 
-A walk-through of `workflow.png`: what each piece does in plain words, how the pieces depend on each
-other, then the equations. Checked against the paper (Ashuach et al., *Nature Methods* 2023) and against
-the implementation in **scvi-tools 1.4.2** (`scvi/module/_multivae.py`); where they disagree, §10 says so.
+Companion to `workflow.png`. Three questions this answers for every step:
 
-Reading order: §1-§5 for the pieces, **§6 for the dependencies** (including "is the decoder dependent on the
-encoder?"), §7 for the math, §8 for the matrix inventory, §9 for one cell end to end.
+1. **What goes in and what comes out** — input and output dimensions, symbolically and numerically.
+2. **Where the matrix comes from** — how its shape is determined, how its numbers are initialised and learned.
+3. **What it tells you** — how to read it once the model is trained.
 
----
-
-## 0. Your figure, transcribed
-
-```
-        Nr x G                                              G x Na
-   ┌───────────────┐                                    ┌──────────────────────┐
-   │ RNA counts    │                                    │ Imputed matrix on    │
-   └──────┬────────┘                                    │ ATAC rows            │
-          │                                             └──────────┬───────────┘
-   ┌──────▼────────┐         ┌─────────────────────┐              │  (Nr + Na) x G
-   │ RNA encoder   │────────▶│ Posterior fusion    │              ▼
-   └───────────────┘  Nr x B │ Precision weighted  │      ┌──────────────────────┐
-                             │ average             │      │ Imputed matrix on    │
-   ┌───────────────┐         └──────────┬──────────┘      │ ATAC rows            │
-   │ ATAC encoder  │────────────────────┘                 └──────────┬───────────┘
-   └──────▲────────┘  Na x B         ┌───▼──────────┐                │
-          │                         │ Latent Space H│                ▼
-   ┌──────┴────────┐                └───┬───────┬───┘         ┌──────────────┐
-   │ ATAC counts   │                    │       │             │ GRN          │
-   └───────────────┘            ┌───────▼──┐ ┌──▼────────┐    └──────────────┘
-        Na x P                  │RNA decoder│ │ATAC decoder│
-                                └───────┬──┘ └────────────┘
-                                        └──────▶ (imputed matrix)
-```
-
-### The letters
-
-| figure | meaning | code name | here |
-|---|---|---|---|
-| `Nr`, `Na` | number of RNA cells, ATAC cells | `n_obs` | `N` |
-| `G` | genes | `n_input_genes` | `G` |
-| `P` | peaks | `n_input_regions` | `P` |
-| `B` | latent width — length of one cell's description | `n_latent` | `L` |
-| `H` | the latent matrix, one row per cell | `qz_m` | `z` |
-
-Your figure uses `B` for latent width; I use `L` so it is not confused with minibatch size. Both are 30 in
-your runs. `Nr x B` under the RNA encoder is the `mu` it emits.
+Verified against `scvi-tools 1.4.2`, `scvi/module/_multivae.py` and `scvi/nn/_base_components.py`, and against
+the paper (Ashuach et al., *Nature Methods* 2023). Numbers are for your run: `G = 36,601` genes,
+`P = 89,796` peaks, `H = 128` hidden, `L = 30` latent, minibatch `B = 128`.
 
 ---
 
-## 1. The task, in plain words
+## 1. What a cell is, numerically
 
-Two measurements of the same tissue:
+The dataloader hands the model **one row per cell, of width `G + P = 126,397`**: the first 36,601 entries are
+gene counts, the last 89,796 are peak counts. A cell that has only RNA has zeros in the peak half, and vice
+versa. The model then cuts the row in two (`_multivae.py:826-835`):
 
-- **RNA**: per cell, how many reads came off each of 36,601 genes.
-- **ATAC**: per cell, how many fragments landed in each of 89,796 open regions.
+```python
+x_rna  = x[:, :G]                  # B x 36,601
+x_atac = x[:, G:G + P]             # B x 89,796
+```
 
-Some cells were assayed both ways, most only one way. Two problems: the units are incomparable ("UMIs of
-GAPDH" vs "fragments in peak 41,203"), and most cells have only one view, so you cannot match rows.
+and derives the masks itself:
 
-MultiVI's answer: learn a **shared 30-number description per cell** such that either measurement can be
-predicted back from it. Cells with RNA get the description from RNA; cells with ATAC get it from ATAC; cells
-with both get a blend. Then "impute the missing RNA" is just "run the RNA predictor on that description".
+```python
+mask_expr = x_rna.sum(1) > 0       # B   bool
+mask_acc  = x_atac.sum(1) > 0      # B   bool
+```
+
+So "unpaired" is not a mode you switch on. It is a property of the row: zeros in one half, and the mask
+follows. Everything downstream is conditioned on those two boolean vectors.
 
 ---
 
-## 2. The encoder, in plain words
+## 2. Every matrix in the model
 
-**In:** one cell — 36,601 counts (RNA) or 89,796 (ATAC), ~95% zeros.
-**Out:** 30 numbers `mu` (best guess) and 30 numbers `sigma2` (uncertainty).
+### 2.1 The rule that fixes every shape
 
-Two matrix multiplies and two small heads:
+Every weight matrix is a `nn.Linear(in_features, out_features)`, so its shape is forced by what it sits
+between. Nothing is chosen by hand. The model is:
 
 ```
-36,601  ->  128  ->  128  ->  30 (mu)  +  30 (sigma2)
+          G ──▶ H ──▶ H ──▶ 2L          (RNA encoder)
+          P ──▶ H ──▶ H ──▶ 2L          (ATAC encoder)
+          G ──▶ H ──▶ H ──▶ 1           (RNA library encoder)
+          P ──▶ H ──▶ H ──▶ 1           (ATAC library encoder)
+          L ──▶ H ──▶ H ──▶ G           (RNA decoder, three times)
+          L ──▶ H ──▶ H ──▶ P           (ATAC decoder)
 ```
 
-**Where the matrices come from.** Each arrow is a weight table `W` plus a bias. `W1` is 128 x 36,601 = 4.7M
-numbers, random at the start, learned by gradient descent. Nothing hand-designed.
+Three details of the layer itself matter for the arithmetic and for reading the model:
 
-**What it learns.** Each row of `W1` is a direction in gene space — a pattern of "these genes move
-together". The encoder discovers which patterns describe a cell, combines them in layer two ("this looks
-like a B cell"), and outputs 30 coordinates.
+- layer order inside every block is **Linear -> LayerNorm -> LeakyReLU -> Dropout(0.1)**;
+- the LayerNorm is **parameter-free** (`elementwise_affine=False`), so it adds no weights;
+- `LeakyReLU` with the default negative slope 0.01, not ReLU.
 
-**Why `sigma2`.** The 30 numbers are an estimate, not a fact. A shallow cell deserves a vaguer description,
-and the model needs a way to say so.
+### 2.2 Inventory
+
+| # | matrix / vector | shape | count | role |
+|---|---|---|---|---|
+| 1 | `W1_R` | `H x G` = 128 x 36,601 | 4,684,928 | first RNA projection |
+| 2 | `b1_R` | `H` | 128 | |
+| 3 | `W2_R` | `H x H` | 16,384 | second RNA projection |
+| 4 | `b2_R` | `H` | 128 | |
+| 5 | `W_mu_R` | `L x H` = 30 x 128 | 3,840 | latent **mean** |
+| 6 | `b_mu_R` | `L` | 30 | |
+| 7 | `W_v_R` | `L x H` | 3,840 | latent **log-variance** |
+| 8 | `b_v_R` | `L` | 30 | |
+| 9 | `W1_l_R`, `W2_l_R`, `w_l_R` | `H x G`, `H x H`, `1 x H` | 4,701,568 + 129 | RNA library size |
+| 10 | `W1_A`, `b1_A` | `H x P` = 128 x 89,796 | 11,493,888 + 128 | first ATAC projection |
+| 11 | `W2_A`, `b2_A` | `H x H` | 16,384 + 128 | |
+| 12 | `W_mu_A`, `W_v_A`, biases | `L x H` each | 7,740 | ATAC posterior |
+| 13 | `W1_l_A`, `W2_l_A`, `w_l_A` | `H x P`, `H x H`, `1 x H` | 11,494,016 + 16,512 + 129 | ATAC library size |
+| 14 | `W1_D_R`, `b1_D_R` | `H x L` = 128 x 30 | 3,840 + 128 | decoder first layer |
+| 15 | `W2_D_R`, `b2_D_R` | `H x H` | 16,384 + 128 | |
+| 16 | `W_s` | `G x H` = 36,601 x 128 | 4,684,928 (+36,601 bias) | **expression proportions** (softmax) |
+| 17 | `W_t` | `G x H` | 4,684,928 + 36,601 | **dispersion** (exp) |
+| 18 | `W_d` | `G x H` | 4,684,928 + 36,601 | **dropout logits** |
+| 19 | `W1_D_A`, `W2_D_A` | `H x L`, `H x H` | 20,480 | ATAC decoder trunk |
+| 20 | `W_p` | `P x H` = 89,796 x 128 | 11,493,888 + 89,796 | **peak probabilities** (sigmoid) |
+| 21 | `px_r` | `G` | 36,601 | per-gene log inverse dispersion |
+| 22 | `region_factors` | `P` | 89,796 | per-peak accessibility prior |
+| 23 | protein stubs | — | 85,948 | unused (0 proteins) |
+
+### 2.3 The arithmetic, to the digit
+
+```
+RNA encoder       (36,601x128 + 128) + (128x128 + 128) + 2x(128x30 + 30)
+                = 4,685,056 + 16,512 + 7,740                     =  4,709,308
+RNA lib encoder   4,685,056 + 16,512 + (128x1 + 1)                 =  4,701,697
+RNA decoder       (30x128 + 128) + (128x128 + 128) + 3x(128x36,601 + 36,601)
+                = 3,968 + 16,512 + 3 x 4,721,529                 = 14,185,067
+ATAC encoder      (89,796x128 + 128) + 16,512 + 7,740               = 11,518,268
+ATAC lib encoder  11,494,016 + 16,512 + 129                        = 11,510,657
+ATAC decoder      (30x128 + 128) + 16,512 + (128x89,796 + 89,796)   = 11,604,164
+per-gene dispersion                                                =     36,601
+per-peak region factors                                            =     89,796
+protein stubs                                                      =     85,948
+                                                                   ------------
+total                                                              = 58,441,506
+```
+
+Every line matches the measured module counts exactly. Two consequences are visible in the arithmetic:
+
+- **`3x` on the RNA decoder**: three output heads (proportions, dispersion, dropout) each need their own
+  `128 x 36,601` matrix. That is why 36,601 genes cost 14.2M while 89,796 peaks cost only 11.6M.
+- **The first layer of the ATAC encoder is 11.5M numbers** — 20% of the entire model in a single matrix,
+  because it must compress 89,796 measurements into 128.
+
+### 2.4 How the numbers get in there
+
+**Initialisation.** PyTorch defaults, applied by `nn.Linear`:
+
+```
+W ~ Uniform( -1/sqrt(fan_in), +1/sqrt(fan_in) )        # Kaiming uniform, a = sqrt(5)
+b ~ Uniform( -1/sqrt(fan_in), +1/sqrt(fan_in) )
+px_r        = randn(G)          # log-dispersion, near 0 -> theta near 1
+region_factors = zeros(P)       # sigmoid(0) = 0.5 for every peak at step 0
+```
+
+**Update rule.** Adam, with scvi-tools' defaults:
+
+```
+optimiser        torch.optim.Adam
+lr               1e-3
+eps              0.01          (not PyTorch's 1e-8 -- scvi raises it for stability)
+weight_decay     1e-6
+betas            (0.9, 0.999)   (PyTorch default)
+
+m_t = 0.9 m_{t-1} + 0.1 g_t
+v_t = 0.999 v_{t-1} + 0.001 g_t^2
+theta_t = theta_{t-1} - lr * m_t / (sqrt(v_t) + eps)
+```
+
+**Loop.** `batch_size = 128`, `drop_last = False`, so 11,000 cells are 86 gradient steps per epoch
+(85 full batches + one of 120). 200 epochs max, early stopping on the validation ELBO. Every one of the
+58.4M numbers above is touched by all 86 steps of every epoch; nothing is solved in closed form.
 
 ---
 
-## 3. The sample, in plain words
+## 3. The forward pass, tensor by tensor
+
+`B = 128` in the "shape" column means 128 cells in one minibatch.
+
+| step | operation | input | output | at B=128 |
+|---|---|---|---|---|
+| 1 | slice the row | `x` (B x 126,397) | `x_R`, `x_A` | 128x36,601, 128x89,796 |
+| 2 | masks | `x_R`, `x_A` | `m_R`, `m_A` | 128, 128 (bool) |
+| 3 | RNA layer 1 | `x_R` | `u1 = W1_R x_R^T + b1_R` | 128x128 |
+| 4 | norm+act | `u1` | `h1 = dropout(LN(LReLU(u1)))` | 128x128 |
+| 5 | RNA layer 2 | `h1` | `h2` | 128x128 |
+| 6 | mean head | `h2` | `mu_R = W_mu h2 + b_mu` | 128x30 |
+| 7 | variance head | `h2` | `v_R = exp(W_v h2 + b_v)` | 128x30 |
+| 8 | library head | `x_R` | `l_R` | 128x1 |
+| 9-14 | same for ATAC | `x_A` | `mu_A`, `v_A`, `l_A` | 128x30, 128x30, 128x1 |
+| 15 | weights | `w`, `m_R`, `m_A` | `W_R = masked_softmax(...)` | 128x2 |
+| 16 | fuse means | `mu_R`, `mu_A` | `mu` | 128x30 |
+| 17 | fuse variances | `v_R`, `v_A` | `v` | 128x30 |
+| 18 | sample | `mu`, `v` | `z = mu + sqrt(v) * eps` | 128x30 |
+| 19 | decoder trunk | `z` | `hd` | 128x128 |
+| 20 | proportions | `hd` | `px_scale = softmax(W_s hd + b_s)` | 128x36,601 |
+| 21 | rate | `px_scale`, `l_R` | `rate = exp(l_R) * px_scale` | 128x36,601 |
+| 22 | dispersion | `hd` | `theta = exp(W_t hd + b_t)` | 128x36,601 |
+| 23 | dropout | `hd` | `pi = W_d hd + b_d` | 128x36,601 |
+| 24 | ATAC decoder | `z` | `p = sigmoid(W_p hd_A + b_p)` | 128x89,796 |
+| 25 | loss | all of the above + data | scalar | 1 |
+
+Forward cost per minibatch, in multiply-accumulates (dominant terms only):
 
 ```
-z = mu + sigma * noise
+RNA encoder layer 1     128 x 128 x 36,601  =   600 M
+ATAC encoder layer 1    128 x 128 x 89,796  = 1,471 M
+ATAC decoder output     128 x 89,796 x 128  = 1,471 M
+RNA decoder, 3 heads    3 x 128 x 36,601 x 128 = 1,799 M
+                                        total ~5.4 G MACs forward, ~16 G with backward
 ```
 
-Jitter the guess by its own uncertainty. Training the decoder on jittered positions stops it memorising
-exact cells, which forces the 30 numbers to form a smooth map. At inference the jitter is off: `z = mu`.
+Per epoch: ~86 x 16 G = 1.4 T MACs at 11,000 cells. That is the number that scales with cells x features x epochs.
 
 ---
 
-## 4. The decoder, in plain words
+## 4. The exact math
 
-**In:** the 30 numbers. **Out:** 36,601 (RNA) or 89,796 (ATAC) numbers — **not counts**.
+### 4.1 Notation
 
-The decoder emits **distribution parameters**: for each gene an expected rate, a dispersion, and a dropout
-logit; for each peak a probability of being open. The loss then asks "how likely were the observed counts
-under that distribution?".
+`x^R ∈ N^BxG` gene counts, `x^A ∈ N^BxP` peak counts, `m_R, m_A ∈ {0,1}^B` masks, `H = 128`, `L = 30`.
 
-Why: counts are noisy. A gene with true rate 3 reads as 1, 5, or 0. The well-posed target is the rate.
+### 4.2 LeakyReLU, LayerNorm, dropout (used everywhere)
 
-The consequence you will see everywhere: a mean is never sparse. Applied to your 11,000 ATAC cells the
-decoder produced a matrix **22.5x denser** than a measured row. Not a threshold — that is what a conditional
-mean looks like. It is also why the GRN sits at the noise floor (§9).
+```
+LeakyReLU(u) = u            if u > 0
+             = 0.01 u       otherwise
+
+LN(u)  = (u - mean(u)) / sqrt(var(u) + 1e-5)      # per row, no learnable scale/shift
+
+dropout(u) = u * Bernoulli(1 - 0.1) / 0.9          # training only
+```
+
+### 4.3 Encoder (two layers, then two heads)
+
+```
+u1 = W1 x^T + b1                    W1: H x G            ->  B x H
+h1 = dropout( LN( LeakyReLU(u1) ) )
+u2 = W2 h1 + b2                    W2: H x H            ->  B x H
+h2 = dropout( LN( LeakyReLU(u2) ) )
+
+mu  = W_mu h2 + b_mu               W_mu: L x H          ->  B x L
+v   = exp( W_v h2 + b_v )          W_v:  L x H          ->  B x L     (a variance)
+```
+
+`exp` is what makes `v` positive without a constraint. The encoder emits a **variance**, not a standard
+deviation.
+
+Library size, from the same input through its own two layers (`LibrarySizeEncoder`,
+`_multivae.py:24-55`) — note the output activation is LeakyReLU, not softplus, so `l` may be negative and
+`exp(l)` is a size factor around 1:
+
+```
+h2_l = FCLayers(x)                 H x G then H x H      ->  B x H
+l    = LeakyReLU( w_l h2_l + b_l )                       ->  B x 1
+size = exp(l)                                            ->  B x 1
+```
+
+### 4.4 Sampling (reparameterisation)
+
+```
+eps ~ Normal(0, I)                 B x L
+z   = mu + sqrt(v) * eps           B x L
+```
+
+The randomness is additive and outside the network, so `dLoss/dmu` and `dLoss/dv` are ordinary gradients.
+
+### 4.5 Fusion
+
+```
+masked_softmax:  W_i = m_i * exp(w_i) / sum_j ( m_j * exp(w_j) )
+
+mu  = sum_m W_m * mu_m             B x L
+v   = sum_m sqrt(W_m) * v_m        B x L
+```
+
+`w = (0.5, 0.5)` by default (`equal`), two learned scalars (`universal`), or an `N x 2` learned table
+(`cell`). Because `m_i` multiplies the numerator, an absent modality gets exactly zero weight and the
+present one renormalises to 1.
+
+### 4.6 RNA decoder
+
+```
+hd       = dropout( LN( LeakyReLU( W2_D h_d1 + b2_D ) ) ),  h_d1 = W1_D z + b1_D      B x H
+px_scale = softmax( W_s hd + b_s )        over the G axis    B x G,  sum_g = 1
+rate     = exp(l) * px_scale                                 B x G
+theta    = exp( px_r )                    px_r is a G-vector  G
+pi       = W_d hd + b_d                                      B x G
+```
+
+`softmax(a)_g = exp(a_g) / sum_j exp(a_j)`. Because it normalises across genes, `px_scale` is the cell's
+**transcriptome composition** — a proportion, comparable between cells regardless of depth. Multiplying by
+`exp(l)` restores counts.
+
+Likelihood per cell (default `gene_likelihood="zinb"`, `_multivae.py:902-911`):
+
+```
+NB(x; mu, theta) = Gamma(x + theta) / ( Gamma(theta) * Gamma(x + 1) )
+                   * ( theta / (theta + mu) )^theta
+                   * ( mu / (theta + mu) )^x
+
+pi0 = sigmoid(pi)                                  probability of a technical zero
+
+p(x = 0)   = pi0 + (1 - pi0) * NB(0; mu, theta)
+p(x > 0)   = (1 - pi0) * NB(x; mu, theta)
+
+rec_R = - sum_g log p(x_g)
+```
+
+`theta` is inverse dispersion: large `theta` -> Poisson-like, small `theta` -> highly over-dispersed.
+
+### 4.7 ATAC decoder
+
+```
+hd = dropout( LN( LeakyReLU( W2_D_A z_1 + b2_A ) ) )     B x H
+p  = sigmoid( W_p hd + b_p )                              B x P     sigmoid(u)=1/(1+e^-u)
+r  = sigmoid(region_factors)                             P
+
+rec_A = - sum_j [ x_j*log(p_j * l * r_j) + (1 - x_j)*log(1 - p_j * l * r_j) ] ,  x_j = 1[count > 0]
+```
+
+`region_factors` is a per-peak learned offset: peaks that are open in most cells drift to `r ≈ 1`, closed
+peaks to `r ≈ 0`. It lets the model spend its `W_p` capacity on *cell-specific* accessibility instead of
+re-learning which peaks are generally open.
+
+### 4.8 The objective
+
+```
+L = (1/B) * sum_i [ m_R(i) * rec_R(i) + m_A(i) * rec_A(i) + beta * KL(i) + J(i) ]
+```
+
+with `beta = 1` from the first step (scvi applies no KL warmup unless `n_epochs_kl_warmup` is set).
+
+```
+KL(i) = 0.5 * sum_k [ mu_ik^2 + v_ik - log(v_ik) - 1 ]
+```
+
+```
+J(i) = KL( q_R || q_A ) + KL( q_A || q_R )
+     = 0.5 * sum_k [ v_R/v_A + v_A/v_R - 2 + (mu_R - mu_A)^2 * (1/v_R + 1/v_A) ]
+     computed only where m_R(i) and m_A(i) are both 1
+```
+
+Three properties of `J` worth knowing:
+
+- the first part `v_R/v_A + v_A/v_R - 2` is `>= 0` with equality only when `v_R = v_A`, so it pushes the two
+  uncertainties together;
+- the second part is the squared distance between the means, weighted by the precisions, so it pushes the two
+  guesses together *and* is forgiving where both are uncertain;
+- with `m_R = 0` or `m_A = 0` the term is skipped entirely — no co-assayed cells means `J ≡ 0`.
+
+### 4.9 What is *not* in the math
+
+No log-normalisation of the input: raw counts go straight into `W1`. No batch norm on the input. No
+softmax over cells — every operation is per cell, which is why the model can stream cells in minibatches and
+why its cost is linear in cells.
 
 ---
 
-## 5. Why there are two of each
+## 5. What each matrix tells you
 
-- **Two encoders, two decoders** because RNA is over-dispersed counts and ATAC is essentially binary; one
-  noise model cannot serve both.
-- **Masks** let one model hold both. `mask = (rowsum of that modality > 0)`, computed, not supplied. A cell
-  with no ATAC counts contributes zero ATAC reconstruction error — it is never asked to explain peaks it
-  does not have.
-- That asymmetry is the imputation: an ATAC-only cell gets `z` from ATAC alone, and the RNA decoder can still
-  be run on that `z`.
+Read this as "after training, what can I legitimately say about this object".
 
----
-
-## 6. How the pieces depend on each other
-
-There are **three different kinds of dependency** here, and mixing them up is the main source of confusion.
-
-1. **Data flow** — at run time, which value is computed from which.
-2. **Parameter dependence** — whose weights were *learned* from whose outputs.
-3. **Gradient flow** — during training, whose error reaches whose weights.
-
-### 6.1 The graph
-
-Data flows left to right, gradients right to left:
-
-```
-  RNA counts ──▶ RNA encoder ──▶ mu_R, sigma_R ──┐
-                                                 ├─▶ fusion ──▶ z ──┬──▶ RNA decoder ──▶ px_scale
-  ATAC counts ─▶ ATAC encoder ─▶ mu_A, sigma_A ──┘                  │                      │
-                                                                    │                      ▼
-                                                                    └──▶ ATAC decoder ─▶ p   imputed matrix
-                                                                                            (G x Na)
-                                          loss ◀── data + masks ◀────────────────────────────┘
-                                            │
-                                            ├──▶ gradients back through every box above
-                                            └──▶ Jeffreys compares mu_R with mu_A directly
-```
-
-Two arrows are worth staring at, because they are the non-obvious ones:
-
-- **The Jeffreys term connects the two encoders directly**, not through `z`. It compares `mu_R`/`sigma_R`
-  with `mu_A`/`sigma_A` for the same cell. That is the only thing tying the two halves of the model together.
-- **The loss touches both decoders and both encoders**, so a change in the ATAC decoder's weights changes
-  the RNA encoder's weights by the next gradient step (through `z`). Everything is coupled during training,
-  even where it is not coupled at run time.
-
-### 6.2 What each piece needs
-
-| piece | needs at run time | its weights were learned from | receives gradient via |
-|---|---|---|---|
-| RNA encoder | RNA counts | RNA decoder + KL + Jeffreys | `recon_R` -> `z` -> `mu_R` |
-| ATAC encoder | ATAC counts | ATAC decoder + KL + Jeffreys | `recon_A` -> `z` -> `mu_A`, plus Jeffreys |
-| fusion | `mu_R`, `sigma_R`, `mu_A`, `sigma_A`, masks, `w` | only `w` is learned (2 or `N x 2` numbers) | `z` into both decoders |
-| `z` | the fused `mu`, `sigma2` | nothing — it is computed | carried by both reconstructions |
-| RNA decoder | `z` **and** the RNA library size | learned to invert the RNA encoder | `recon_R` + KL |
-| ATAC decoder | `z` **and** the ATAC library size | learned to invert the ATAC encoder | `recon_A` |
-
-Note the column that surprises people: **the decoders take two inputs, not one.** `z` says what the cell is;
-the library size says how deeply it was sequenced. The RNA rate is `exp(library) * px_scale`, so depth and
-biology are separable. That is why the library-size encoders exist even though they produce a single number.
-
-### 6.3 Is the decoder dependent on the encoder?
-
-The honest answer is three answers, because it depends which sense you mean:
-
-| sense | dependent? | why |
+| object | what it tells you | caveat |
 |---|---|---|
-| **parameters** | **no** | `p(x | z)` is a fixed function with its own weights. It never reads the encoder's weights. You can feed it any 30-vector: a random one, a cell average, an interpolation between two cells, a perturbed one. It will answer. |
-| **training** | **yes, circularly** | during training the decoder only ever saw `z` produced by the encoder (plus noise). Its weights are tuned to *that distribution* of `z`. |
-| **run time** | **sequential, not dependent** | encoder -> `z` -> decoder is a pipeline, but each step is a separate function. The decoder cannot start until the encoder finishes; it does not need the encoder to exist as a parameter set. |
+| `W1_R` (128 x 36,601) | 128 directions in gene space: each row's large entries are genes that co-vary. Probing a row gives a rough "gene program". | rows are not orthogonal, not sparse, and sit under a nonlinear stack — this is not PCA. Use it as a hypothesis generator, not a factorisation. |
+| `W_mu_R`, `W_v_R` (30 x 128) | how the 128-dim code is collapsed into 30 coordinates, and how uncertainty is read off it | the 30 coordinates are identified only up to rotation; individual dimensions have no guaranteed meaning. Distances are meaningful, axes are not. |
+| `mu_W`, `v` per cell | the cell's coordinates and its confidence | high `v` tracks shallow cells and transitional states; it is a usable per-cell QC |
+| `l` per cell | the model's estimate of `log` sequencing depth; `exp(l)` multiplies the decoder's output | should track `log(total counts)`; large disagreement means a cell that is unusual for its depth |
+| `px_scale` (B x 36,601) | the cell's transcriptome **composition** — what share of its reads each gene gets, depth-free | this is the imputed expression matrix; it has no zeros and is smooth (22.5x denser than a real row) |
+| `theta = exp(px_r)` (G) | per-gene over-dispersion: which genes are noisy | a gene property, not a cell property; learned across all cells |
+| `pi` (B x G) | per-cell, per-gene probability that a zero is technical | only used by the ZINB likelihood |
+| `p` (B x P) | per-cell probability each peak is open | not used downstream in your pipeline (it is the ATAC reconstruction) |
+| `region_factors` (P) | which peaks are open in general — a learned accessibility prior per peak | starts at `sigmoid(0) = 0.5` for every peak, so it is a pure learned quantity |
+| `z` (N x 30) | the joint embedding: one row per cell, comparable across modalities | only comparable *within* one trained model; a scSAGA `H` is a different space with the same shape |
+| `J` per cell | disagreement between the cell's RNA and ATAC views | a per-cell QC: a doublet or a mislabelled barcode tends to score high |
 
-The practical consequences, in order of how likely they are to bite you:
-
-1. **You can decode anything.** `z = 0` (the prior mean), the midpoint of two cells, a path between cell
-   types. The decoder is a standalone generator. This is what makes perturbation and interpolation analyses
-   possible.
-2. **You cannot mix a decoder with a foreign encoder.** This is the one that matters for your repo. Your
-   pipeline saves `joint_embedding_H.npy` for both methods, both `N x L`, both called `H`. They are **not the
-   same space**. A MultiVI decoder trained on MultiVI's `z` has never seen a scSAGA `H` and will produce
-   nonsense on it — the numbers have the same shape and no shared meaning. Never cross them, and never
-   compare them directly beyond scale-free metrics.
-3. **The decoder degrades gracefully with distance.** Because it was trained on the encoder's `z`
-   distribution, decoding a `z` from a *different* dataset (reference mapping) works only if that dataset's
-   cells land in the same region. That is exactly what the Jeffreys term buys you, and why the unpaired case
-   fails: without it, the ATAC encoder's `z` for the same cell sits far from the RNA encoder's, and the RNA
-   decoder produces a blur (measured FOSCTTM 0.43 vs 0.003).
-
-In one sentence: **the decoder does not depend on the encoder, but it depends on the *space* the encoder
-produces — and that space is a property of the pair, not of either alone.**
-
-### 6.4 What breaks when a piece is missing
-
-| missing piece | consequence | measured here |
-|---|---|---|
-| co-assayed cells | Jeffreys = 0, the two encoders drift, one latent space becomes two | FOSCTTM 0.43 (random 0.5) vs 0.003 paired |
-| RNA for a cell | `z` from ATAC only; the RNA decoder's output is a prediction, not a reconstruction | the imputation path |
-| ATAC for a cell | `z` from RNA only; the ATAC mask silences its peak error | — |
-| KL term | no pressure toward a common space; every cell gets a private coordinate | not run |
-| correct library size | rate scaled by the wrong depth; gene means shift uniformly | gene mean shift 0.336 sd (MultiVI) |
-| matching latent space | decoder emits a blur or noise | see 6.3, point 2 |
+One more, on the loss: the four terms are **not** on a common scale. `rec_R` is a sum over 36,601 genes,
+`rec_A` a sum over 89,796 peaks, `KL` a sum over 30 coordinates. The relative sizes are set by the data, and
+the optimiser trades them off implicitly. That is why `beta` is 1 and not tuned: the natural balance already
+favours reconstruction, which is what you want.
 
 ---
 
-## 7. The mathematics
+## 6. One cell, end to end, with numbers
 
-Notation: modality `m` in `{R, A}`; cell `i`; `x_i^R` gene counts (length `G`); `x_i^A` peak counts
-(length `P`); `L = 30`; `H = 128`; minibatch size `B`.
-
-### 7.1 Encoder (per modality, separate weights)
+An ATAC-only cell:
 
 ```
-h1 = LayerNorm( LeakyReLU( W1 x + b1 ) )      W1: H x G (or H x P)        B x H
-h2 = LayerNorm( LeakyReLU( W2 h1 + b2 ) )     W2: H x H                  B x H
-mu     = W_mu h2 + b_mu                       W_mu: L x H                B x L
-sigma2 = exp( W_v h2 + b_v )                  W_v:  L x H                B x L
+in           89,796 counts, ~2,500 non-zero
+encode       W1_A (128 x 89,796): 11.5M MACs -> 128 numbers
+             layer 2: 16k MACs -> 128 numbers
+             heads: mu (30), v (30)
+mask         m_R = 0, so the RNA encoder's output is discarded; W_R = 0 in the fusion
+fuse         z = mu_A                                    30 numbers
+decode       W1_D_R (128 x 30) -> 128
+             W2_D_R (128 x 128) -> 128
+             3 heads x (36,601 x 128) = 14.1M MACs -> 3 x 36,601 numbers
+out          px_scale: 36,601 proportions summing to 1
+export       log1p(1e4 * px_scale) -> one column of the 36,601 x 11,000 imputed matrix
 ```
 
-From `scvi.nn.Encoder` (used at `_multivae.py:367`): activation is **LeakyReLU**; **LayerNorm** after each
-layer; dropout 0.1; variance is `exp(linear)` so it is positive by construction. The code stores a
-**variance**, not a standard deviation.
-
-A second encoder per modality produces one number, the library size:
-
-```
-l = softplus( w_l h' + b )                    length 1 per cell
-```
-
-### 7.2 Sampling
-
-```
-eps ~ Normal(0, I)              B x L
-z   = mu + sqrt(sigma2) * eps   B x L
-```
-
-Randomness sits outside the network, so gradients reach `mu` and `sigma2` normally.
-
-### 7.3 Fusion
-
-```
-W_m = masked_softmax(w_m, mask_m)      across modalities, sum to 1, absent modality -> 0
-mu  = sum_m W_m * mu_m                 B x L
-var = sum_m sqrt(W_m) * var_m          B x L
-```
-
-`w` is per-modality: `equal` (0.5/0.5, default), `universal` (2 learned numbers), or `cell` (an `N x 2`
-learned table).
-
-A cell with one modality keeps that belief exactly (`W = 1` for the present one). This is **not** precision
-weighting and **not** a product of experts — nothing divides by a variance. The paper writes it the same way:
-`Z_c = w_A Z_c^A + w_R Z_c^R`, `sum_m w_m = 1`. The variance line is a heuristic pool (`sqrt` weights), exact
-only for a single modality.
-
-### 7.4 RNA decoder
-
-```
-h        = LeakyReLU stack(z)                  B x H    (two layers, LayerNorm)
-px_scale = softmax( W_s h + b_s )              B x G    proportions over genes, sum to 1
-rate     = exp(l) * px_scale                   B x G    expected counts
-theta    = exp( W_t h + b_t )                  G        per-gene inverse dispersion
-pi       = W_d h + b_d                         B x G    dropout logits
-```
-
-Loss per cell, summed over genes:
-
-```
-ZINB (default):  -log p(x | rate, theta, pi) = -sum_g log ZINB(x_g ; rate_g, theta_g, pi_g)
-NB:              drop pi
-Poisson:         rate only
-```
-
-The `softmax` is why `px_scale` is a **within-cell proportion**: it says what share of that cell's reads went
-to each gene; multiplying by `exp(l)` makes expected counts. `log1p(1e4 * px_scale)` is the imputed
-expression your pipeline stores.
-
-### 7.5 ATAC decoder
-
-```
-h = LeakyReLU stack(z)                 B x H
-p = sigmoid( W_p h + b_p )             B x P     probability each peak is open
-r = sigmoid(region_factors)            P         learned per-peak accessibility prior
-```
-
-Loss per cell, summed over peaks, against binarised counts:
-
-```
-BCE = -sum_j [ x_j log(p_j l r_j) + (1 - x_j) log(1 - p_j l r_j) ] ,   x_j = 1[count > 0]
-```
-
-### 7.6 Objective
-
-Per minibatch, averaged over cells:
-
-```
-L = mean_i [  mask_R(i) * (-log p(x_i^R | z_i))            RNA reconstruction
-            + mask_A(i) * BCE(x_i^A, p_i)                  ATAC reconstruction
-            + beta * KL( q(z_i|x_i) || Normal(0,I) )       keep the map tidy
-            + Jeffreys( q_R(z_i) || q_A(z_i) ) ]           make the encoders agree
-```
-
-`beta = 1`; no separate weight on Jeffreys in scvi-tools 1.4.2 — added to the KL directly (`_multivae.py:868`).
-
-```
-KL = 0.5 * sum_k [ mu_k^2 + sigma_k^2 - log(sigma_k^2) - 1 ]
-
-J  = KL(q_R||q_A) + KL(q_A||q_R)
-   = 0.5 * sum_k [ sigma_R^2/sigma_A^2 + sigma_A^2/sigma_R^2 - 2
-                   + (mu_R - mu_A)^2 (1/sigma_R^2 + 1/sigma_A^2) ]
-```
-
-`J` is computed only where `mask_R & mask_A` (`_multivae.py:934-970`). With no co-assayed cells it is exactly
-zero — the failure mode in §6.4.
-
-### 7.7 Optimisation
-
-Shuffled minibatches of 128, Adam, 200 epochs, early stopping on held-out ELBO. One pass over 11,000 cells is
-86 gradient steps. Nothing is closed-form; every matrix in §8 is updated by gradient descent.
+The ATAC decoder runs too (in training it must, for `rec_A`), but its output is a `89,796`-long vector of
+probabilities that nothing downstream reads.
 
 ---
 
-## 8. Where every matrix is, and how big
+## 7. How to inspect these in practice
 
-`G = 36,601`, `P = 89,796`, `H = 128`, `L = 30`. Counted by instantiating the module.
+```python
+model.get_latent_representation()                     # z,        N x 30
+model.get_latent_representation(modality="expression")  # mu_R,  N x 30
+model.get_latent_representation(modality="accessibility")  # mu_A, N x 30
+model.get_normalized_expression(indices=rows)        # px_scale, len(rows) x 36,601
+model.module.px_r                                    # G      log-dispersion
+model.module.region_factors                          # P      logits; sigmoid for probabilities
+model.module.z_decoder_expression.px_scale_decoder   # W_s and b_s
+model.module.z_encoder_expression.fc_layers[0][0].weight   # W1_R, 128 x 36,601
+```
 
-| module | layers | parameters |
-|---|---|---|
-| `z_encoder_expression` | 36,601 -> 128, 128 -> 128, 128 -> 30 (mean), 128 -> 30 (var) | 4,709,308 |
-| `l_encoder_expression` | 36,601 -> 128, 128 -> 128, 128 -> 1 | 4,701,697 |
-| `z_decoder_expression` | 30 -> 128, 128 -> 128, three heads 128 -> 36,601 | 14,185,067 |
-| `z_encoder_accessibility` | 89,796 -> 128, 128 -> 128, 128 -> 30 x 2 | 11,518,268 |
-| `l_encoder_accessibility` | 89,796 -> 128, 128 -> 128, 128 -> 1 | 11,510,657 |
-| `z_decoder_accessibility` | 30 -> 128, 128 -> 128, 128 -> 89,796 | 11,604,164 |
-| protein stubs (0 proteins) | — | 85,948 |
-| **total** | | **58,441,506** |
+Two sanity checks that catch most misuse:
 
-The ATAC encoder's first layer alone is 11.5M numbers — 20% of the model in one matrix, because it must map
-89,796 peaks to 128 numbers. RNA pays for three decoder heads, ATAC for one, which is why 36,601 genes cost
-14.2M and 89,796 peaks cost 11.6M.
-
----
-
-## 9. One cell, end to end
-
-An ATAC-only cell from your 11,000:
-
-1. **Encode.** 89,796 peak counts (~2,500 non-zero) -> `W1` (128 x 89,796, ~11.5M multiply-adds) -> two more
-   small layers -> `mu` (30) + `sigma2` (30). Its RNA mask is 0, so the RNA encoder contributes nothing.
-2. **Fuse.** One belief: `W_A = 1`, `W_R = 0`. `z = mu`.
-3. **Decode.** `z` -> RNA decoder (30 -> 128 -> 128 -> 36,601, three heads, ~14M multiply-adds) -> `px_scale`,
-   a 36,601-long vector of proportions summing to 1.
-4. **Export.** `log1p(1e4 * px_scale)` becomes one column of the `36,601 x 11,000` imputed matrix, stacked
-   under the measured RNA rows to make `(Nr + Na) x G` for Arboreto.
-
-Why the GRN result follows: every entry is a conditional mean from a softmax — no zeros, and neighbouring
-cells (nearby `z`) get nearly identical rows. GRNBoost2 looks for co-variation across cells, and a smooth
-function of a 30-dimensional latent has strong smooth co-variation that is not in the data. That is the
-mechanism behind AUPRC 0.006 against prevalence 0.005 and early precision 0.000 — not a broken network code,
-but an input that is too regular.
+- `px_scale.sum(axis=1)` should be 1.0 for every cell (it is a softmax over genes).
+- `theta = exp(model.module.px_r)` should be roughly constant across cells and vary across genes; if it varies
+  with depth, something is mis-specified.
 
 ---
 
-## 10. Three places the figure and the code disagree
+## 8. Where the figure and the code disagree
 
-1. **"Posterior fusion: Precision weighted average"** -> the code does a **masked weighted mean**
-   (`masked_softmax`, then a weighted sum; variances weighted by `sqrt(w)`). No `1/sigma^2` anywhere. The paper
-   agrees with the code. Relabel the box.
-2. **The arrow from the ATAC decoder into the imputed expression matrix** -> the `G x Na` matrix comes from the
-   **RNA decoder** applied to ATAC cells' `z`. The ATAC decoder produces a `P x Na` peak matrix your pipeline
-   never uses. Remove that arrow.
-3. **`n_hidden` default** is `min(128, sqrt(n_features))`, so it is 128 for any realistic dataset; it does not
-   grow with the peak count.
-
-One more, not in the figure but affecting results: the **default likelihood is ZINB**, so the dropout head is
-used. Under `gene_likelihood="nb"` that head is allocated and ignored — a 4.7M-parameter no-op.
+1. **"Precision weighted average"** -> it is a **masked weighted mean** (`masked_softmax`, then a weighted sum).
+   Nothing divides by a variance; the paper agrees (`Z_c = w_A Z_c^A + w_R Z_c^R`).
+2. **The arrow from the ATAC decoder to the imputed expression matrix** -> that `G x Na` matrix comes from the
+   **RNA decoder** on the ATAC cells' `z`. The ATAC decoder produces `P x Na` probabilities nobody uses.
+3. **`n_hidden` default** is `min(128, sqrt(n_features))`, so 128 in practice; it does not grow with peaks.
 
 ---
 
-## 11. Glossary
+## 9. Glossary
 
-| term | plain meaning |
+| term | meaning |
 |---|---|
-| encoder | funnel from a cell's counts to 30 numbers + 30 variances |
-| decoder | reverse funnel from 30 numbers to distribution parameters for every feature |
-| latent `z` | the 30 numbers; the cell's coordinates |
-| `mu`, `sigma2` | per-coordinate guess and variance from one encoder |
-| mask | `rowsum(counts) > 0`; which modality a cell actually has |
-| fusion | combining the two beliefs into one `z` |
-| library size `l` | sequencing depth of a cell; the decoder's second input |
-| `px_scale` | per-cell proportions over genes; the imputed expression |
-| `rate` | `px_scale` x library size; expected counts |
-| dispersion `theta` | over-dispersion of a gene's counts |
-| dropout `pi` | ZINB zero-inflation logit |
-| `p` | per-peak probability of being open |
-| region factor | learned per-peak accessibility prior |
-| KL | penalty keeping the map centred and smooth |
-| Jeffreys | penalty forcing the two encoders to agree on co-assayed cells |
-| ELBO | the objective: data likelihood minus the penalties |
+| `G`, `P`, `H`, `L`, `B` | genes, peaks, hidden width, latent width, minibatch size |
+| `mu`, `v` | per-cell mean and variance of the 30 latent coordinates (from one encoder) |
+| `z` | the sampled latent, `mu + sqrt(v) * eps` |
+| mask `m` | `rowsum(counts) > 0`; whether a cell has that modality |
+| `px_scale` | softmax over genes; the cell's depth-free composition; the imputed expression |
+| `rate` | `exp(l) * px_scale`; expected counts |
+| `theta` | `exp(px_r)`; per-gene inverse dispersion |
+| `pi` | per-cell, per-gene dropout logit |
+| `p` | per-peak openness probability |
+| `region_factors` | per-peak learned accessibility prior |
+| `l` | per-cell library size (depth) |
+| KL | penalty pulling `q(z)` toward `Normal(0,1)` |
+| Jeffreys | symmetric KL between the two modality posteriors, on co-assayed cells only |
+| ELBO | data likelihood minus the penalties; what training maximises |
