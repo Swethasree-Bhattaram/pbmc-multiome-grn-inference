@@ -37,44 +37,53 @@ what each matrix means) and `docs/multivi-architecture-and-scaling.md` (complexi
            │      └─────────┬──────┘  └────┬──────────────┘
            │                │ px_scale ❸    │ p ❹
            │      ┌─────────▼───────────┐   │
-           │      │ imputed matrix      │   │  (used only by the loss)
-           │      │ G x Na              │   │
-           │      │ log1p(1e4·px_scale) │   │
+           │      │ imputed matrix      │   │
+           │      │ G x Na, log1p(1e4·) │   │
            │      └─────────┬───────────┘   │
            │      ┌─────────▼───────────┐   │
-           │      │ stack with measured │   │
-           │      │ RNA   (Nr+Na) x G   │   │
+           │      │ stack + measured RNA│   │
+           │      │ (Nr+Na) x G         │   │
            │      └─────────┬───────────┘   │
            │      ┌─────────▼───────────┐   │
            │      │ GRNBoost2           │   │
-           │      │ → network.tsv       │   │
            │      └─────────────────────┘   │
            │                                │
-  ┌────────┴────────────────────────────────┴──────────────────┐
-  │ LOSS  (training only)   reads the four marked points        │
-  │  ❶ Jeffreys : mu_R,v_R ↔ mu_A,v_A        paired cells only  │
-  │  ❷ KL       : H ↔ N(0,1)                                   │
-  │  ❸ recon_R  : px_scale × l  vs  x_R                        │
-  │  ❹ recon_A  : p × l × r     vs  (x_A > 0)                  │
-  └────────────────────────────┬───────────────────────────────┘
-                               │ gradients → every weight, once per minibatch
+           ▼ x_R (the data)                 ▼ p (the prediction)
+  ┌──────────────────────────────────────────────────────────┐
+  │ LOSS   (training only)   one scalar per cell              │
+  │  ❶ Jeffreys : mu_R,v_R ↔ mu_A,v_A         paired only     │
+  │  ❷ KL       : H ↔ N(0,1)                                 │
+  │  ❸ recon_R  : px_scale × l  vs  x_R                       │
+  │  ❹ recon_A  : p × l × r     vs  (x_A > 0)                 │
+  └───────────────────────────┬──────────────────────────────┘
+                              ┊
+                              ▲  gradient step  (dashed, upward, training only)
+                              ┊  → every weight: both encoders, w, both decoders
 ```
 
-**Read it top to bottom.** There are two forks and no loops: one fork at the inputs (RNA left, ATAC right),
-one fork at the decoders (expression path, peak path). The single vertical spine in between is
-`encoder → fusion → H → decoder`, which is why the whole model is one shared bottleneck.
+**Wiring key — three arrow types, three meanings:**
 
-The loss box sits at the bottom and pulls from **four marked points** rather than sitting "above" anything:
-
-| mark | where it is in the flow | what the loss does with it |
+| arrow | direction | carries |
 |---|---|---|
-| ❶ | the two `mu, v` arrows out of the encoders | Jeffreys: pull the two beliefs together, paired cells only |
-| ❷ | the latent `H` box | KL: pull `H` toward `N(0,1)` |
-| ❸ | `px_scale` out of the RNA decoder | reconstruction against the RNA counts |
-| ❹ | `p` out of the ATAC decoder | reconstruction against the binarised peak counts |
+| solid `▼` between boxes | down | data: counts → belief → `z` → parameters → matrix → network |
+| solid `▼` into LOSS | down | the loss **reads** a value (the four taps ❶-❹) |
+| dashed `▲` out of LOSS | **up** | the **gradient**, once per minibatch, into every weight |
 
-That is the cohesion: every loss term reads a value that is already drawn, and no arrow goes backwards. The
-only thing returning upward is the gradient step — a training mechanism, not data.
+The two long rails are both reads, and both go down: the **far-left rail** carries `x_R` from the counts box to
+the loss (so `recon_R` can compare), the **far-right rail** carries `p` from the ATAC decoder to the loss (so
+`recon_A` can compare). Neither rail continues upward past the loss.
+
+So to your question: **no, `p` does not travel back up to the encoder.** `p` goes *down* into the loss, full
+stop. The encoder is affected by `p` only through the dashed arrow — the gradient of the loss with respect to
+the ATAC encoder's weights, which flows through `z`:
+
+```
+LOSS → ∂L/∂mu_A → ∂L/∂W_ATAC          (data never moves; only weights do)
+```
+
+That is the difference between the two arrows. One carries a value forward and stops; the other carries a
+correction backward and changes a number on disk (in memory, really). Nothing in the forward pass ever runs
+right to left or bottom to top.
 
 ### Legend — the only place symbols are defined
 
