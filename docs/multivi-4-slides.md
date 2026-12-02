@@ -61,7 +61,46 @@ what each matrix means) and `docs/multivi-architecture-and-scaling.md` (complexi
                               ┊  → every weight: both encoders, w, both decoders
 ```
 
-**Wiring key — three arrow types, three meanings:**
+### How to read this figure (speaker notes, in order)
+
+1. **We start with two count matrices.** RNA counts, `Nr x G` = 11,000 x 36,601. ATAC counts, `Na x P` =
+   11,000 x 89,796. Both are sparse — most entries are zero — and a cell that was assayed only one way simply
+   has zeros in the other matrix.
+
+2. **Each matrix goes into its own encoder.** The RNA encoder is two matrix multiplies with a nonlinearity
+   between them, `G → 128 → 128`, ending in two small heads that produce 30 numbers for the mean (`mu_R`) and
+   30 for the variance (`v_R`). The ATAC encoder does the same with its own weights, `P → 128 → 128 → 30`.
+   Each encoder sees only its own modality and nothing else.
+
+3. **Both sets of 30 numbers go into the posterior fusion.** It computes a masked weighted mean: the weights
+   come from a softmax that is forced to zero for whichever modality a cell lacks. So a cell with both gets a
+   blend, and a cell with one keeps that one unchanged. Output: `mu` and `v`, 30 numbers each per cell.
+
+4. **One sample is drawn per cell:** `z = mu + sqrt(v) * noise`. That `z` is the latent space `H`,
+   `(Nr + Na) x 30` — one row per cell. **This is the integration output**; everything downstream reads it.
+
+5. **`H` goes into the RNA decoder:** `30 → 128 → 128 → 36,601`, ending in a softmax over genes. The output
+   `px_scale` says, for each cell, what fraction of its reads should go to each gene. It is a proportion, so it
+   is comparable across cells regardless of depth.
+
+6. **To score it, multiply by the cell's library size.** `rate = exp(l) * px_scale` gives expected counts, which
+   are compared with the observed RNA counts (that is `recon_R`). The ATAC decoder does the same job on its own
+   side: `30 → 128 → 128 → 89,796` probabilities `p`, compared with the binarised peaks (that is `recon_A`).
+
+7. **For a cell with only ATAC there is no RNA to compare against — but the RNA decoder still runs on its
+   `z`.** That row of `px_scale` *is* the imputation. No neighbours, no reference lookup, no separate
+   algorithm: same weights, one forward pass. `log1p(1e4 * px_scale)` becomes one column of the `G x Na`
+   imputed matrix.
+
+8. **The loss adds four numbers per cell:** RNA reconstruction, ATAC reconstruction, a KL term that keeps `H`
+   tidy, and the Jeffreys term, which on cells that have *both* modalities pulls `mu_R` toward `mu_A` so the
+   two encoders agree. Gradients flow back, every weight moves slightly, and the whole thing repeats 86 times
+   per epoch for up to 200 epochs.
+
+9. **After training, only the right-hand path is used:** the imputed `G x Na` block is stacked under the
+   measured RNA rows to make `(Nr + Na) x G`, and that matrix goes into GRNBoost2.
+
+### Wiring key — three arrow types, three meanings
 
 | arrow | direction | carries |
 |---|---|---|
