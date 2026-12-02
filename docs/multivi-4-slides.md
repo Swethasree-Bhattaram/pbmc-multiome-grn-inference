@@ -390,3 +390,162 @@ without shrinking box 2. Circle the cause, not the symptom.
 - **Blocker:** 12 metrics are `n/a` for want of `labels.txt`. Nothing biological is verified yet.
 
 *Next:* add labels, then the 4-config ablation in `report_extrapolated.md` §7.
+
+---
+
+# Add-on slides A-D — components and dependencies
+
+Four slides that slot in **right after Slide 1** (the workflow). They push "does it scale" to slide 6 and the
+results to slide 8, which is the right order: how it works -> what feeds what -> then cost -> then results.
+
+Everything here uses the corrected labels: masked weighted mean (not precision weighting), decoder takes
+`z` **and** library size, the ATAC decoder's output is unused downstream.
+
+---
+
+## Slide A — What each box does
+
+Same nine boxes as Slide 1, each with a 3-6 word job description inside. Nothing else on the slide.
+
+```
+        RNA                                          ATAC
+  ┌──────────────────────┐                    ┌────────────────────────┐
+  │ 1 RNA counts         │ N x G              │ 2 ATAC counts          │ N x P
+  │   what was measured  │                    │   what was measured    │
+  └──────────┬───────────┘                    └───────────┬────────────┘
+             │ x_r                                        │ x_a
+  ┌──────────▼───────────┐                    ┌───────────▼────────────┐
+  │ 3 RNA encoder        │ G -> 128 -> 30     │ 4 ATAC encoder         │ P -> 128 -> 30
+  │   counts -> mu, var  │                    │   counts -> mu, var    │
+  └──────────┬───────────┘                    └───────────┬────────────┘
+             └────────────────┬───────────────────────────┘
+                    ┌─────────▼──────────────┐
+                    │ 5 fusion               │
+                    │   two beliefs -> one z │  + masks, + weights w
+                    └─────────┬──────────────┘
+                    ┌─────────▼──────────────┐
+                    │ 6 z                    │ N x 30
+                    │   the cell's position  │
+                    └────┬──────────────┬────┘
+        ┌────────────────▼───┐      ┌───▼────────────────────┐
+        │ 7 RNA decoder      │      │ 8 ATAC decoder         │
+        │   z -> proportions │      │   z -> peak openness   │
+        └────────────────────┘      └────────────────────────┘
+```
+
+Speaker notes — the same table, one line per box:
+
+| box | job | in -> out |
+|---|---|---|
+| 1 RNA counts | the measurement itself | — -> `N x 36,601` |
+| 2 ATAC counts | the measurement itself | — -> `N x 89,796` |
+| 3 RNA encoder | compress one cell's genes into a position + uncertainty | `N x G` -> `N x 30` twice |
+| 4 ATAC encoder | same, from peaks | `N x P` -> `N x 30` twice |
+| 5 fusion | one position from two beliefs, ignoring modalities a cell lacks | 2 x `N x 30` -> `N x 30` |
+| 6 z | the cell's coordinates; the integration output | `N x 30` |
+| 7 RNA decoder | position -> predicted expression distribution | `N x 30` -> `N x 36,601` |
+| 8 ATAC decoder | position -> predicted openness distribution | `N x 30` -> `N x 89,796` |
+| 9 loss (off-figure) | score the predictions, push gradients back | scalar |
+
+*Say this:* "Two funnels in, one bottleneck in the middle, two funnels out. The bottleneck is 30 numbers per
+cell — that is the integration. The right-hand funnels do not produce counts; they produce distribution
+parameters."
+
+---
+
+## Slide B — What depends on what
+
+One graph, two colours if you can: data flow left to right, gradient flow right to left.
+
+```
+  RNA counts ─▶ RNA encoder ─▶ mu_R, var_R ─┐
+                                            ├─▶ fusion ─▶ z ─┬─▶ RNA decoder ─▶ px_scale
+  ATAC counts ─▶ ATAC encoder ─▶ mu_A, var_A ┘                │
+                                                              └─▶ ATAC decoder ─▶ p
+                    ▲                                                    │
+                    │                                                    ▼
+                    └──────── gradients ◀── loss ◀── data + masks ◀───────┘
+                                              ▲
+                              Jeffreys ───────┘   (compares mu_R with mu_A directly,
+                                                  not through z)
+```
+
+Four bullets, nothing more:
+
+- **Data flows one way:** counts -> encoder -> belief -> fusion -> `z` -> decoder -> parameters.
+- **Gradients flow the other way**, so every box is coupled during training even where it is not coupled at
+  run time. Change one weight, every upstream weight feels it on the next step.
+- **Jeffreys bypasses `z`.** It compares the two encoders' beliefs directly, on co-assayed cells only. It is
+  the single term that ties the RNA and ATAC halves together — remove paired cells and it is zero.
+- **The decoders take two inputs, not one:** `z` (what the cell is) and the library size (how deep it was
+  sequenced). `rate = exp(l) * px_scale`.
+
+*Say this:* "Everything is one connected graph during training. At run time only the left-to-right arrows
+exist. That difference is why a model can be coupled during fitting and still be used one box at a time
+afterwards."
+
+---
+
+## Slide C — What each piece needs
+
+| piece | needs at run time | learned against | gradient arrives via |
+|---|---|---|---|
+| RNA encoder | RNA counts only | the RNA decoder, KL, Jeffreys | `recon_R` -> `z` -> `mu_R` |
+| ATAC encoder | ATAC counts only | the ATAC decoder, KL, Jeffreys | `recon_A` -> `z` -> `mu_A`, plus Jeffreys |
+| fusion | both beliefs + masks + `w` | only `w` is learned (2 numbers or `N x 2`) | through `z` |
+| `z` | the fused belief | nothing — computed | both reconstructions |
+| RNA decoder | `z` + RNA library size | learned to invert the RNA encoder | `recon_R` + KL |
+| ATAC decoder | `z` + ATAC library size | learned to invert the ATAC encoder | `recon_A` |
+
+Bottom strip of the slide — what breaks when a piece is missing:
+
+| missing | what happens | measured |
+|---|---|---|
+| co-assayed cells | Jeffreys = 0, the two halves drift apart | FOSCTTM 0.43 vs 0.003 (random 0.5) |
+| a cell's RNA | `z` from ATAC only; the RNA row becomes a prediction | the imputation path |
+| the KL term | no common space; every cell gets a private coordinate | not run |
+| matching latent space | decoder emits a blur | see slide D |
+
+*Say this:* "Each encoder sees one modality and nothing else. The decoders need two things — the position and
+the depth. And the only thing connecting the two halves is the Jeffreys term, which is why the paired cells
+are not optional."
+
+---
+
+## Slide D — Is the decoder dependent on the encoder?
+
+Three answers, one table, because the question is ambiguous:
+
+| sense | dependent? | why |
+|---|---|---|
+| **parameters** | **no** | the decoder is a fixed function `p(x | z)` with its own weights. It never reads the encoder's. Feed it any 30-vector — zeros, a cell average, an interpolation — and it answers. |
+| **training** | **yes, circularly** | it only ever saw `z` values that the encoder produced (plus noise), so its weights are tuned to that distribution of `z`. |
+| **run time** | **sequential, not dependent** | encoder -> `z` -> decoder is a pipeline, but each step is a separate function with separate weights. |
+
+Then the one consequence that matters for this project:
+
+- **Same shape, different space.** Both methods write `joint_embedding_H.npy`, both `N x 30`. They are not the
+  same space. A MultiVI decoder has never seen a scSAGA `H`; feeding one in gives numbers that fit and mean
+  nothing. Never mix, never compare directly beyond scale-free metrics.
+
+*Say this:* "The decoder does not depend on the encoder — but it depends on the space the encoder makes, and
+that space belongs to the pair, not to either one. That is why you cannot swap halves between methods, and
+why the unpaired case degrades: the ATAC belief lands where the RNA decoder was never trained."
+
+---
+
+## Deck order after the insert
+
+| # | slide | source |
+|---|---|---|
+| 1 | What MultiVI is + the nine boxes | Slide 1 |
+| 2 | What each box does | Slide A |
+| 3 | What depends on what | Slide B |
+| 4 | What each piece needs | Slide C |
+| 5 | Is the decoder dependent on the encoder | Slide D |
+| 6 | Does it scale to 10^6 cells | Slide 2 |
+| 7 | MultiVI vs scSAGA | Slide 3 |
+| 8 | What the 11k run showed | Slide 4 |
+
+If you only have room for three of the four, drop Slide C — its content is a superset of what Slide B's
+bullets already say, and Slides A, B and D each carry a distinct idea.
