@@ -12,57 +12,69 @@ what each matrix means) and `docs/multivi-architecture-and-scaling.md` (complexi
 ## Slide 1 — How it works
 
 ```
-   Nr x G                  ┌──────────────┐              ┌───────────────┐      Na x P
-  ┌───────────┐    x_r     │ RNA encoder  │              │ ATAC encoder  │  x_a  ┌────────────┐
-  │RNA counts │────────────▶│ G → 128 → 30 │              │ P → 128 → 30  │◀──────│ATAC counts │
-  └───────────┘             └──────┬───────┘              └──────┬────────┘       └────────────┘
-                                   │ mu_R, v_R                   │ mu_A, v_A
-                                   └─────────────┬───────────────┘
-                                   ┌─────────────▼─────────────┐
-                                   │ Posterior fusion          │
-                                   │ two beliefs → one         │  masked weighted mean
-                                   │                           │  masks m_R, m_A · weights w
-                                   └─────────────┬─────────────┘
-                                   ┌─────────────▼─────────────┐
-                                   │ Latent space H            │  (Nr + Na) x 30
-                                   │ one row per cell          │  ← integration output
-                                   └──────┬───────────────┬────┘
-                        ┌─────────────────▼──┐        ┌───▼──────────────────┐
-                        │ RNA decoder        │        │ ATAC decoder         │
-                        │ 30 → 128 → G       │        │ 30 → 128 → P         │
-                        └─────────┬──────────┘        └──────────────────────┘
-                                  │ px_scale
-                        ┌─────────▼──────────────────┐
-                        │ × exp(l) → rate ;          │
-                        │ log1p(1e4 · px_scale)      │
-                        │ = imputed matrix   G x Na  │
-                        └─────────┬──────────────────┘
-                        ┌─────────▼──────────────────┐
-                        │ stack with measured RNA    │  (Nr + Na) x G
-                        │ + mask.npy (which is real) │
-                        └─────────┬──────────────────┘
-                        ┌─────────▼──────────────────┐
-                        │ GRNBoost2 → network.tsv    │
-                        └────────────────────────────┘
-
-                 TRAINING ONLY — not part of the flow above
-        ┌──────────────────────────────────────────────────────────┐
-        │ LOSS   (reads four things, emits one scalar per cell)     │
-        │  1  recon_R : x_R      vs rate                           │◀── the RNA data
-        │  2  recon_A : x_A      vs p · l · r                      │◀── the ATAC data
-        │  3  KL      : H        vs N(0,1)                         │◀── the latent
-        │  4  Jeffreys: mu_R,v_R vs mu_A,v_A  (paired cells only)   │◀── both beliefs
-        └───────────────────────────┬──────────────────────────────┘
-                                    │ gradients → every weight, once per minibatch
+                    RNA                                ATAC
+             Nr x G                            Na x P
+       ┌────────────────┐                 ┌─────────────────┐
+       │ RNA counts     │                 │ ATAC counts     │
+       └────────┬───────┘                 └────────┬────────┘
+                │ x_r                              │ x_a
+       ┌────────▼───────┐                 ┌────────▼────────┐
+       │ RNA encoder    │                 │ ATAC encoder    │
+       │ G → 128 → 30   │                 │ P → 128 → 30    │
+       └───┬────────┬───┘                 └───┬─────────┬───┘
+           │        │ mu_R, v_R ❶             │         │ mu_A, v_A ❶
+           │        └────────────┬────────────┘         │
+           │          ┌──────────▼──────────────┐       │
+           │          │ Posterior fusion        │       │
+           │          │ masked weighted mean    │  masks m_R, m_A · weights w
+           │          └──────────┬──────────────┘       │
+           │          ┌──────────▼──────────────┐       │
+           │          │ Latent space H ❷        │  (Nr+Na) x 30
+           │          └─────┬──────────────┬────┘  ← integration output
+           │      ┌─────────▼──────┐  ┌────▼──────────────┐
+           │      │ RNA decoder    │  │ ATAC decoder      │
+           │      │ 30 → 128 → G   │  │ 30 → 128 → P      │
+           │      └─────────┬──────┘  └────┬──────────────┘
+           │                │ px_scale ❸    │ p ❹
+           │      ┌─────────▼───────────┐   │
+           │      │ imputed matrix      │   │  (used only by the loss)
+           │      │ G x Na              │   │
+           │      │ log1p(1e4·px_scale) │   │
+           │      └─────────┬───────────┘   │
+           │      ┌─────────▼───────────┐   │
+           │      │ stack with measured │   │
+           │      │ RNA   (Nr+Na) x G   │   │
+           │      └─────────┬───────────┘   │
+           │      ┌─────────▼───────────┐   │
+           │      │ GRNBoost2           │   │
+           │      │ → network.tsv       │   │
+           │      └─────────────────────┘   │
+           │                                │
+  ┌────────┴────────────────────────────────┴──────────────────┐
+  │ LOSS  (training only)   reads the four marked points        │
+  │  ❶ Jeffreys : mu_R,v_R ↔ mu_A,v_A        paired cells only  │
+  │  ❷ KL       : H ↔ N(0,1)                                   │
+  │  ❸ recon_R  : px_scale × l  vs  x_R                        │
+  │  ❹ recon_A  : p × l × r     vs  (x_A > 0)                  │
+  └────────────────────────────┬───────────────────────────────┘
+                               │ gradients → every weight, once per minibatch
 ```
 
-Read the top half left to right: it is a **feed-forward** path, counts → encoder → belief → `z` → decoder →
-imputed matrix → network. Nothing loops.
+**Read it top to bottom.** There are two forks and no loops: one fork at the inputs (RNA left, ATAC right),
+one fork at the decoders (expression path, peak path). The single vertical spine in between is
+`encoder → fusion → H → decoder`, which is why the whole model is one shared bottleneck.
 
-The **Jeffreys term is at the bottom because it is a loss, not a step.** It consumes the two encoders'
-beliefs as *inputs* and contributes one number to the objective; nothing flows out of it into the forward
-pass. The only loop in the picture is the optimiser loop, which runs once per minibatch and touches every
-weight — that is a training loop, not a data cycle.
+The loss box sits at the bottom and pulls from **four marked points** rather than sitting "above" anything:
+
+| mark | where it is in the flow | what the loss does with it |
+|---|---|---|
+| ❶ | the two `mu, v` arrows out of the encoders | Jeffreys: pull the two beliefs together, paired cells only |
+| ❷ | the latent `H` box | KL: pull `H` toward `N(0,1)` |
+| ❸ | `px_scale` out of the RNA decoder | reconstruction against the RNA counts |
+| ❹ | `p` out of the ATAC decoder | reconstruction against the binarised peak counts |
+
+That is the cohesion: every loss term reads a value that is already drawn, and no arrow goes backwards. The
+only thing returning upward is the gradient step — a training mechanism, not data.
 
 ### Legend — the only place symbols are defined
 
